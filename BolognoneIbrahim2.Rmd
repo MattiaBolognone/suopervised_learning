@@ -1,0 +1,1989 @@
+---
+title: "Statistical Learning - Project 2"
+author: "Mattia Secondino Bolognone 100546951, Youssef Rafaat Ibrahim 100545795"
+output: html_document
+date: "2024-12-18"
+---
+
+Dataset:
+
+https://www.kaggle.com/datasets/gauravtopre/bank-customer-churn-dataset/data
+
+CustomerId: A unique identifier for each customer.
+CreditScore: The customer's creditworthiness, represented numerically.
+Country: The customer's country of residence.
+Gender: The customer's gender (e.g., Male or Female).
+Age: The customer's age in years.
+Tenure: The number of years the customer has been with the bank.
+Balance: The customer's account balance.
+ProductsNumber: The number of products the customer holds with the bank.
+CreditCard: Indicates whether the customer has a credit card (1 = Yes, 0 = No).
+ActiveMember: Indicates whether the customer is an active member (1 = Yes, 0 = No).
+EstimatedSalary: The customer's estimated annual salary.
+Churn: A binary variable (1 = Yes, 0 = No) indicating whether the customer has left the bank.
+
+# Preprocessing
+
+```{r setup, include=FALSE}
+
+options(max.print = 10000)  # Increase the maximum print limit
+knitr::opts_chunk$set(echo = TRUE, message = TRUE, warning = FALSE)
+
+```
+
+Load the data
+
+```{r}
+
+rm(list = ls())
+library(readr)
+df <- read.csv("Bank Customer Churn Prediction.csv")
+library(dplyr)
+glimpse(df)
+
+```
+
+Remove ID variable
+
+```{r}
+
+library(tidyverse)
+df <- df %>% dplyr::select(-customer_id)
+
+```
+
+Convert y into Factor
+
+```{r}
+
+df$churn <- as.factor(df$churn)
+
+```
+
+Perform feature engineering
+
+```{r}
+library(forcats)
+# Replace values in the country column
+df$country <- fct_collapse(df$country,
+                           FR = "France",
+                           DE = "Germany",
+                           ES = "Spain")
+# Replace values in the gender column
+df$gender <- fct_collapse(df$gender,
+                          F = "Female",
+                          M = "Male")
+# This way, these features are also converted from chr to Factor
+```
+
+Split the data
+
+```{r}
+
+library(caret)
+# Create a training and testing split
+set.seed(123)  # For reproducibility
+in_train <- createDataPartition(df$churn, p = 0.8, list = FALSE)
+# Split the data
+training <- df[in_train, ]
+testing <- df[-in_train, ]
+# Check the number of rows in each split
+nrow(training)
+nrow(testing)
+# Verify the distribution of the target variable in the training set
+table(df$churn)
+table(training$churn) / length(training$churn)
+# There are 80% 0s and 20% 1s, which means the y is unbalanced
+
+```
+
+
+Look for strange values
+
+```{r}
+
+summary(training)
+summary(testing)
+# There are no strange values, but there might be outliers
+
+```
+
+Manage outliers ensuring that the outlier thresholds are computed only on the training set and then applied to both (wo/ age and churn variables)
+
+```{r}
+
+replace_outliers_with_na <- function(training, testing, exclude_columns = c()) {
+  for (col in seq_along(training)) {
+    if (col %in% exclude_columns) next
+    if (is.numeric(training[[col]])) {
+      # Calculate bounds based on training set
+      Q1 <- quantile(training[[col]], 0.25, na.rm = TRUE)
+      Q3 <- quantile(training[[col]], 0.75, na.rm = TRUE)
+      IQR <- Q3 - Q1
+      lower_bound <- Q1 - 1.5 * IQR
+      upper_bound <- Q3 + 1.5 * IQR
+      # Replace outliers with NA in both training and test sets
+      training[[col]][training[[col]] < lower_bound | training[[col]] > upper_bound] <- NA
+      testing[[col]][testing[[col]] < lower_bound | testing[[col]] > upper_bound] <- NA
+    }
+  }
+  return(list(training = training, testing = testing))
+}
+# Apply the function to training and testing datasets
+result <- replace_outliers_with_na(training, testing, exclude_columns = c(4, 11))
+# Extract the processed training and testing datasets
+training <- result$training
+testing <- result$testing
+
+```
+
+Manage NAs (The knnImpute model is trained only on the training set using preProcess)
+
+```{r}
+
+# Analyze missing data in training and testing sets
+sum(is.na(training))  # Total NAs in the training set
+sum(is.na(testing))   # Total NAs in the testing set
+# Calculate proportion of missing values in each column
+training_na_proportion <- sapply(training, function(x) mean(is.na(x)))
+testing_na_proportion <- sapply(testing, function(x) mean(is.na(x)))
+training_na_proportion  # View missing data proportions in training
+testing_na_proportion   # View missing data proportions in testing
+# Visualize missing data patterns using VIM's aggr function
+library(VIM)
+aggr(
+  training, 
+  numbers = TRUE, 
+  sortVars = TRUE, 
+  labels = names(training), 
+  cex.axis = 0.5, 
+  gap = 1, 
+  ylab = c('Missing data', 'Pattern')
+)
+library(mice)
+# Display missing data pattern with vertical variable names
+md.pattern(testing, rotate.names = TRUE)  # Display variable names vertically
+# Apply KNN Imputation for training and testing datasets
+training <- kNN(training, k = 5, imp_var = F)
+testing <- kNN(testing, k = 5, imp_var = F)
+# The function will impute missing values in each dataset while leaving other values untouched.
+# Check if any missing values remain after imputation
+anyNA(training)
+anyNA(testing)
+# Other less sophisticated options could have been:
+# - Replacing NAs with 0
+# - Imputing them with the median
+# - Using na.omit (to remove rows with missing values)
+
+```
+
+```{r}
+
+training_y_numeric <- training
+training_y_numeric$churn <- as.numeric(training_y_numeric$churn) - 1
+# Visualize correlations with labels
+library(GGally)
+ggcorr(training_y_numeric[, -c(2, 3)], label = TRUE)
+# There is little correlation between all variables -> better not to skip any of them
+
+```
+
+Check the structure of the data
+
+```{r}
+
+str(training)
+str(testing)
+
+```
+
+# Visualization
+
+Visualize y imbalance
+
+```{r}
+
+library(ggplot2)
+ggplot(training, aes(churn)) + 
+  geom_bar() + 
+  xlab("Churn") + 
+  ggtitle("Churn Distribution")
+
+```
+
+Visualize through box plots and density plots
+
+```{r}
+
+# Boxplot: Age by Churn
+ggplot(training, aes(x = churn, y = age, fill = churn)) +
+  geom_boxplot() +
+  xlab("Churn") +
+  ylab("Age") +
+  ggtitle("Age by Churn")
+ggplot(training, aes(balance)) + 
+  geom_density()
+# Boxplot: Balance by Churn
+ggplot(df, aes(x = churn, y = balance, fill = churn)) +
+  geom_boxplot() +
+  xlab("Churn") +
+  ylab("Balance") +
+  ggtitle("Balance by Churn")
+# Density Plot: Balance by Churn
+ggplot(training, aes(x = balance, fill = churn, colour = churn)) +
+  geom_density(alpha = 0.5) +
+  xlab("Balance") +
+  ylab("Density") +
+  ggtitle("Balance Distribution by Churn")
+# Standardize the selected features
+x_scaled <- scale(training[, c(1, 4, 5, 6, 7, 10)])
+# Generate boxplots for standardized features
+featurePlot(
+  x = as.data.frame(x_scaled),  # Convert scaled matrix to data frame
+  y = as.factor(training$churn),  # Ensure churn is a factor
+  plot = "box",
+  layout = c(3, 2)  # Adjust layout for readability
+)
+
+```
+
+Visualize through tables and bar plots
+
+```{r}
+
+table(training$churn, training$products_number)
+ggplot(training, aes(churn, fill = as.factor(products_number))) +
+  geom_bar()
+ggplot(training, aes(products_number, fill = churn)) +
+  geom_bar()
+table(training$churn, training$active_member)
+ggplot(training, aes(churn, fill = as.factor(active_member))) +
+  geom_bar()
+ggplot(training, aes(active_member, fill = churn)) +
+  geom_bar()
+
+```
+
+# Classification
+
+## LDA
+
+Train the model
+
+```{r}
+
+library(MASS)
+lda_results_different_priors <- lda(churn~., data = training, prior = c(0.8, 0.2))
+lda_results_equal_priors <- lda(churn~., data = training)
+lda_results_different_priors
+lda_results_equal_priors
+# There is only one linear classifier because there are 2 groups
+
+```
+
+Predict the testing set
+
+```{r}
+
+# Compute the posterior probabilities
+probs_different_priors <- predict(lda_results_different_priors, newdata = testing)$posterior
+head(probs_different_priors)
+probs_equal_priors <- predict(lda_results_equal_priors, newdata = testing)$posterior
+head(probs_equal_priors)
+# Predict using Bayes' Rule
+preds_different_priors = predict(lda_results_different_priors, newdata = testing)$class
+head(preds_different_priors)
+preds_equal_priors <- predict(lda_results_equal_priors, newdata = testing)$class
+head(preds_equal_priors)
+
+```
+
+Evaluate performance
+
+```{r}
+
+confusionMatrix(preds_different_priors, testing$churn)
+confusionMatrix(preds_equal_priors, testing$churn)
+# LDA's performance is roughly the same with different priors or with equal priors
+
+```
+
+## QDA
+
+Train the model
+
+```{r}
+
+qda_results_different_priors <- qda(churn~., data = training, prior = c(0.8, 0.2))
+qda_results_equal_priors <- qda(churn~., data = training)
+qda_results_different_priors
+qda_results_equal_priors
+# There is only one linear classifier because there are 2 groups
+
+```
+
+Predict the testing set
+
+```{r}
+
+# Compute the posterior probabilities
+probs_different_priors <- predict(qda_results_different_priors, newdata = testing)$posterior
+head(probs_different_priors)
+probs_equal_priors <- predict(qda_results_equal_priors, newdata = testing)$posterior
+head(probs_equal_priors)
+# Predict using Bayes' Rule
+preds_different_priors <- predict(qda_results_different_priors, newdata = testing)$class
+head(preds_different_priors)
+preds_equal_priors <- predict(qda_results_equal_priors, newdata = testing)$class
+head(preds_equal_priors)
+
+```
+
+Evaluate performance
+
+```{r}
+
+confusionMatrix(preds_different_priors, testing$churn)
+confusionMatrix(preds_equal_priors, testing$churn)
+# QDA's performance is EXACLTY the same with different priors or with equal priors, and slightly better than LDA
+
+```
+## Benchmark Model
+
+```{r}
+
+table(df$churn)
+majority_class_obs <- max(table(df$churn))
+majority_class_obs/nrow(df)
+# Good performance due to unbalanced y
+
+```
+
+## Logistic Regression
+
+Train the model
+
+```{r}
+
+lr_results <- glm(churn ~ ., family = binomial(link = "logit"), data = training)
+summary(lr_results)
+
+```
+
+Predict the testing set
+
+```{r}
+
+# Compute the posterior probabilities
+probs <- predict(lr_results, newdata = testing, type = "response")
+head(probs)
+preds <- as.factor(ifelse(probs > 0.5, "1", "0"))
+head(preds)
+
+```
+
+Evualuate performance
+
+```{r}
+
+confusionMatrix(preds, testing$churn)
+
+```
+
+## Penalized Logistic Regression
+
+Train the model
+
+```{r}
+
+library(glmnet)
+# Convert predictors to a numeric matrix
+predictors_matrix <- model.matrix(churn ~ . - 1, data = training)
+# Fit penalized logistic regression
+penalized_lr_results <- glmnet(
+  x = predictors_matrix, 
+  y = as.numeric(training$churn),  # Ensure target variable is numeric
+  family = "binomial",
+  alpha = 0, 
+  lambda = 0.01
+)
+# View model summary
+print(penalized_lr_results)
+summary(penalized_lr_results)
+
+```
+
+Predict the testing set
+
+```{r}
+
+# Compute the posterior probabilities
+testing_matrix <- model.matrix(churn ~ . - 1, data = testing)
+penalized_probs <- predict(penalized_lr_results, newx = testing_matrix, type = "response")
+head(penalized_probs)
+penalized_preds <- as.factor(ifelse(penalized_probs > 0.5, "1", "0"))
+head(penalized_preds)
+
+```
+
+Evaluate performance
+
+```{r}
+
+confusionMatrix(penalized_preds, testing$churn)
+
+```
+
+Re-train and re-validate the model tuning the hyperparameters alpha and lambda
+
+```{r}
+
+# Define training control for cross-validation
+cv_control <- trainControl(
+  method = "cv",                # Cross-validation method
+  number = 5,                   # Number of folds
+  classProbs = TRUE,            # Compute class probabilities
+)
+# Create a grid for hyperparameter tuning
+hyperparameter_grid <- expand.grid(
+  alpha = seq(0, 1, 0.1),       # Elastic net mixing parameter
+  lambda = seq(0, 0.1, 0.02)    # Regularization strength
+)
+# Create temporary factors for churn with renamed levels
+training_temp <- training
+training_temp$churn <- factor(training$churn, levels = c("0", "1"), labels = c("No", "Yes"))
+testing_temp <- testing
+testing_temp$churn <- factor(testing$churn, levels = c("0", "1"), labels = c("No", "Yes"))
+# Train the penalized logistic regression model using the modified datasets
+penalized_logit_model <- train(
+  churn ~ .,                    
+  data = training_temp,          # Use the temporary dataset
+  method = "glmnet",            
+  metric = "Kappa",             
+  preProcess = c("center", "scale"),
+  tuneGrid = hyperparameter_grid,
+  trControl = cv_control        
+)
+# Predict using the temporary testing dataset
+predictions <- predict(penalized_logit_model, newdata = testing_temp)
+# Evaluate the confusion matrix
+evaluation_results <- confusionMatrix(predictions, testing_temp$churn)
+print(evaluation_results)
+print(penalized_logit_model)
+
+```
+
+
+Variable importance
+
+```{r}
+
+# Compute variable importance
+lr_importance <- varImp(penalized_logit_model, scale = FALSE)
+# Plot variable importance
+plot(
+  lr_importance, 
+  scales = list(y = list(cex = 0.95)),
+  main = "Variable Importance in Penalized Logistic Regression"
+)
+
+```
+
+
+## ROC
+
+```{r}
+# ROC for QDA with different priors
+library(pROC)  # For ROC curve and AUC
+# Create ROC object
+roc_curve <- roc(testing$churn, probs_different_priors[, 2])
+# Calculate AUC
+auc_value <- auc(roc_curve)
+print(auc_value)
+# Plot the ROC curve
+plot.roc(testing$churn, probs_different_priors[, 2],
+         print.auc = TRUE,              # Print AUC on the plot
+         auc.polygon = TRUE,            # Fill the area under the curve
+         grid = c(0.1, 0.2),            # Grid intervals for readability
+         max.auc.polygon = TRUE,        # Highlight max AUC polygon
+         print.thres = TRUE,            # Print optimal threshold
+         legacy.axes = TRUE)            # Use legacy axes (1 - Specificity)
+library(pROC)  # For ROC curve and AUC
+# ROC for QDA with equal priors
+# Create ROC object
+roc_curve <- roc(testing$churn, probs_equal_priors[, 2])
+# Calculate AUC
+auc_value <- auc(roc_curve)
+print(auc_value)
+# Plot the ROC curve
+plot.roc(testing$churn, probs_equal_priors[, 2],
+         print.auc = TRUE,              # Print AUC on the plot
+         auc.polygon = TRUE,            # Fill the area under the curve
+         grid = c(0.1, 0.2),            # Grid intervals for readability
+         max.auc.polygon = TRUE,        # Highlight max AUC polygon
+         print.thres = TRUE,            # Print optimal threshold
+         legacy.axes = TRUE)            # Use legacy axes (1 - Specificity)
+# ROC for Logistic Regression
+# Create ROC object
+roc_curve <- roc(testing$churn, probs)
+# Calculate AUC
+auc_value <- auc(roc_curve)
+print(auc_value)
+# Plot the ROC curve
+plot.roc(testing$churn, probs,
+         print.auc = TRUE,              # Print AUC on the plot
+         auc.polygon = TRUE,            # Fill the area under the curve
+         grid = c(0.1, 0.2),            # Grid intervals for readability
+         max.auc.polygon = TRUE,        # Highlight max AUC polygon
+         print.thres = TRUE,            # Print optimal threshold
+         legacy.axes = TRUE)            # Use legacy axes (1 - Specificity)
+# ROC for Penalized Logistic Regression
+# Create ROC object
+roc_curve <- roc(testing$churn, penalized_probs)
+# Calculate AUC
+auc_value <- auc(roc_curve)
+print(auc_value)
+# Plot the ROC curve
+plot.roc(testing$churn, penalized_probs,
+         print.auc = TRUE,              # Print AUC on the plot
+         auc.polygon = TRUE,            # Fill the area under the curve
+         grid = c(0.1, 0.2),            # Grid intervals for readability
+         max.auc.polygon = TRUE,        # Highlight max AUC polygon
+         print.thres = TRUE,            # Print optimal threshold
+         legacy.axes = TRUE)            # Use legacy axes (1 - Specificity)
+# ROC for tuned Penalized Logistic Regression
+# Predict probabilities for the testing set
+logit_probabilities <- predict(penalized_logit_model, testing, type = "prob")
+# Overall ROC plot
+plot.roc(
+  testing$churn, 
+  logit_probabilities[, 2],
+  print.auc = TRUE, 
+  auc.polygon = TRUE, 
+  grid = c(0.1, 0.2),
+  max.auc.polygon = TRUE,
+  print.thres = TRUE,
+  main = "Overall ROC Curve"
+)
+# ROC plot by Gender groups
+plot.roc(
+  testing$churn[testing$gender == "M"], 
+  logit_probabilities[testing$gender == "M", 2], 
+  print.auc = TRUE, 
+  col = "blue", 
+  print.auc.col = "blue", 
+  print.auc.y = 0.98, 
+  print.auc.x = 0.6,
+  main = "ROC Curve by Gender"
+)
+plot.roc(
+  testing$churn[testing$gender == "F"], 
+  logit_probabilities[testing$gender == "F", 2], 
+  add = TRUE, 
+  print.auc = TRUE, 
+  col = "pink", 
+  print.auc.col = "pink", 
+  print.auc.y = 0.7, 
+  print.auc.x = 0.8
+)
+
+```
+
+## QDA with Different Priors Using the Threshold for the Best Sensitivity - Specificity Trade-off
+
+Predict the testing set
+
+```{r}
+
+# Compute posterior probabilities
+probs_different_priors <- predict(qda_results_different_priors, newdata = testing)$posterior
+head(probs_different_priors)
+# Apply threshold of 0.165 to classify
+preds_different_priors <- ifelse(probs_different_priors[, 2] > 0.165, "1", "0")
+preds_different_priors <- factor(preds_different_priors, levels = levels(testing$churn))
+head(preds_different_priors)
+```
+
+Evaluate performance
+
+```{r}
+
+confusionMatrix(preds_different_priors, testing$churn)
+
+```
+
+## Cost-sensitive Learning
+
+### Cost Definitions
+
+**True Negatives (TN):**  
+Predicted as no churn, and the customer does not churn.  
+**Cost = 0 EUR** (no retention action needed, and the customer is happy).
+
+**False Negatives (FN):**  
+Predicted as no churn, but the customer actually churns.  
+**Cost = 300 EUR** (lower customer value).
+
+**False Positives (FP):**  
+Predicted as churn, but the customer does not churn.  
+**Cost = 50 EUR** (cheaper retention incentive).
+
+**True Positives (TP):**  
+Predicted as churn, and the customer actually churns.  
+**Cost = 120 EUR**, calculated as:
+
+\[
+\text{Cost}_{TP} = (1 - \gamma) \times \text{Customer Value} + \gamma \times \text{Retention Incentive}
+\]
+
+Where:  
+- **Customer Value = 300 EUR**  
+- **Retention Incentive = 50 EUR**  
+- **\(\gamma = 0.8\)** (probability the customer accepts the incentive).
+
+\[
+\text{Cost}_{TP} = 0.2 \times 300 + 0.8 \times 50 = 120 \, \text{EUR}
+\]
+
+
+```{r}
+
+# Benchmark (best performing model up to now)
+confusion_cost_euross <- c(0, 50, 300, 120)
+conf_matrix <- confusionMatrix(preds_equal_priors, testing$churn)$table
+cost_per_customer <- sum(confusion_cost_euross * conf_matrix) / sum(conf_matrix)
+cost_per_customer
+
+```
+
+Find the threshold that minimizes cost (maximizes savings)
+
+```{r}
+
+# Initialize the matrix to store costs
+cost_matrix <- matrix(NA, nrow = 100, ncol = 10)  # 100 repetitions for 10 threshold values
+# Define thresholds and costs
+thresholds <- seq(0.05, 0.5, 0.05)  # Thresholds to evaluate
+confusion_cost_euross <- c(0, 50, 300, 120) # Cost of TN, FP, FN, TP
+# Loop through thresholds
+for (j in seq_along(thresholds)) {
+  threshold <- thresholds[j]
+  cat("Processing threshold:", threshold, "\n")
+  for (i in 1:100) {
+    # Randomly split the data into training (40%) and testing (60%)
+    d <- createDataPartition(training$churn, p = 0.4, list = FALSE)
+    train <- training[d, ]
+    test <- training[-d, ]
+    # Train QDA model
+    qda_model <- qda(churn ~ ., data = train)
+    # Predict posterior probabilities and classes for the test set
+    probs <- predict(qda_model, newdata = test)$posterior
+    preds <- ifelse(probs[, 2] > threshold, "1", "0")  # Classify using threshold
+    preds <- factor(preds, levels = levels(test$churn))  # Ensure factor levels match
+    # Compute confusion matrix
+    conf_matrix <- confusionMatrix(preds, test$churn)$table
+    # Calculate cost per customer
+    cost_per_customer <- sum(confusion_cost_euross * conf_matrix) / sum(conf_matrix)
+    # Store the cost in the matrix
+    cost_matrix[i, j] <- cost_per_customer
+  }
+}
+# Print the cost matrix
+print(cost_matrix)
+# Create a boxplot for cost vs thresholds
+boxplot(cost_matrix, 
+        main = "Threshold Optimization for Cost",
+        ylab = "Cost per Customer (Unit)",
+        xlab = "Decision Threshold",
+        names = thresholds,               # Threshold values as names
+        las = 1)                                    # Rotate axis labels for better readability
+apply(cost_matrix, 2, median) 
+# 0.20 is the optimal threshold for minimizing expected cost
+
+```
+
+Different implementation, slightly different result
+
+The second implementation (75%-25% split) is likely more reliable because:
+It trains the model on more data, improving generalization.
+Smaller test sets are sufficient for evaluating thresholds without overfitting concerns.
+
+```{r}
+
+# Initialize the matrix to store costs
+cost_matrix <- matrix(NA, nrow = 100, ncol = 10)  # 100 repetitions for 10 threshold values
+# Define thresholds and costs
+thresholds <- seq(0.05, 0.5, 0.05)  # Thresholds to evaluate
+confusion_cost_euross <- c(0, 50, 300, 120)  # Cost of TN, FP, FN, TP
+# Loop through thresholds
+j <- 0
+for (threshold in thresholds) {
+  j <- j + 1
+  cat("Processing threshold:", threshold, "\n")
+  for (i in 1:100) {
+    # Randomly split the data into training (75%) and testing (25%)
+    d <- createDataPartition(training$churn, p = 0.8, list = FALSE)
+    train <- training[d, ]
+    test <- training[-d, ]
+    # Train QDA model
+    qda_model <- qda(churn ~ ., data = train)
+    # Predict posterior probabilities and classes for the test set
+    probs <- predict(qda_model, newdata = test)$posterior
+    preds <- ifelse(probs[, 2] > threshold, "1", "0")  # Classify using threshold
+    preds <- factor(preds, levels = levels(test$churn))  # Ensure factor levels match
+    # Compute confusion matrix
+    conf_matrix <- confusionMatrix(preds, test$churn)$table
+    # Calculate cost per customer
+    cost_per_customer <- sum(as.vector(conf_matrix) * confusion_cost_euross) / sum(conf_matrix)
+    # Store the cost in the matrix
+    cost_matrix[i, j] <- cost_per_customer
+  }
+}
+# Print the cost matrix
+print(cost_matrix)
+# Create a boxplot for cost vs thresholds
+boxplot(cost_matrix, 
+        main = "Threshold Optimization for Cost",
+        ylab = "Cost per Customer (Unit)",
+        xlab = "Threshold Value",
+        names = thresholds,
+        las = 2)
+
+# Analyze median costs across thresholds
+median_costs <- apply(cost_matrix, 2, median)
+cat("Median Costs Across Thresholds:\n")
+print(median_costs)
+
+```
+
+
+## QDA with Equal Priors Using the Threshold that Minimizes Expected Cost
+
+Predict the testing set
+
+```{r}
+
+# Compute posterior probabilities
+probs_equal_priors <- predict(qda_results_equal_priors, newdata = testing)$posterior
+head(probs_equal_priors)
+# Apply threshold of 0.25 to classify
+preds_equal_priors <- ifelse(probs_equal_priors[, 2] > 0.25, "1", "0")
+preds_equal_priors <- factor(preds_equal_priors, levels = levels(testing$churn))
+qda_pred <- preds_equal_priors
+head(preds_equal_priors)
+
+```
+
+Evaluate performance
+
+```{r}
+
+confusionMatrix(preds_equal_priors, testing$churn)
+
+```
+
+## Risk Learning
+
+```{r}
+
+# Calculate the annual risk for each customer
+risk_per_customer <- testing$estimated_salary * probs_equal_priors[, 2] * 12
+# Visualize the distribution of money at risk
+hist(risk_per_customer, 
+     main = "Distribution of Annual Risk Per Customer", 
+     xlab = "Money at Risk (EUR)")
+# Calculate the percentage of high-risk customers
+high_risk_percentage <- sum(risk_per_customer > 500000) / length(risk_per_customer)
+cat("Percentage of high-risk customers:", high_risk_percentage * 100, "%\n")
+# Sort customers by money at risk, in descending order
+sorted_risk <- sort(risk_per_customer, decreasing = TRUE, index.return = TRUE)
+# Most risky values:
+head(sorted_risk$x)
+# Most risky customer indices:
+head(sorted_risk$ix)
+
+```
+
+Risk-sensitive threshold
+
+```{r}
+# Step 1: Calculate annual risk for each customer
+risk_per_customer <- testing$estimated_salary * probs_equal_priors[, 2] * 12  # Extract probabilities for class "Yes"
+# Step 2: Identify high-risk customers
+high_risk_customers <- risk_per_customer > 500000  # Define high-risk customers 
+# Step 3: Apply different thresholds based on risk
+threshold_high_risk <- 0.2  # Lower threshold for high-risk customers
+threshold_non_high_risk <- 0.25  # Standard threshold for others
+# Step 4: Generate predictions based on thresholds
+preds_dynamic <- ifelse(
+  high_risk_customers & probs_equal_priors[, 2] > threshold_high_risk, "1", 
+  ifelse(!high_risk_customers & probs_equal_priors[, 2] > threshold_non_high_risk, "1", "0")
+)
+preds_dynamic <- factor(preds_dynamic, levels = c("0", "1"))
+# Step 5: Evaluate the model's performance
+conf_matrix_dynamic <- confusionMatrix(preds_dynamic, testing$churn)$table
+cat("Confusion Matrix with Dynamic Thresholds:\n")
+print(conf_matrix_dynamic)
+# Step 6: Calculate average cost per customer
+cost.unit <- c(0, 50, 300, 120)  # TN, FP, FN, TP costs
+dynamic_cost_per_customer <- sum(as.vector(conf_matrix_dynamic) * cost.unit) / sum(conf_matrix_dynamic)
+cat("Average Cost per Customer with Dynamic Thresholds: ", dynamic_cost_per_customer, "\n")
+# Step 7: Visualize the distribution of high-risk and low-risk thresholds
+library(ggplot2)
+risk_data <- data.frame(
+  risk = risk_per_customer,
+  churn_prob = probs_equal_priors[, 2],
+  is_high_risk = high_risk_customers
+)
+ggplot(risk_data, aes(x = churn_prob, fill = is_high_risk)) +
+  geom_histogram(binwidth = 0.05, alpha = 0.7, position = "identity") +
+  facet_wrap(~ is_high_risk, scales = "free_y", labeller = as_labeller(c(`TRUE` = "High Risk", `FALSE` = "Low Risk"))) +
+  geom_vline(xintercept = c(threshold_high_risk, threshold_non_high_risk), linetype = "dashed", color = "red") +
+  ggtitle("Churn Probability Distribution by Risk Level") +
+  xlab("Churn Probability") +
+  ylab("Frequency") +
+  theme_minimal()
+
+```
+
+## Decision Trees
+
+```{r}
+
+params <- expand.grid(minsplit = seq(1, 10, 2), maxdepth = seq(2, 5, 1), cp = seq(0.001, 0.1, 0.02), minbucket = seq(1, 5, 2))
+library(rpart)
+for (j in 1:nrow(params)) {
+  model <- rpart(churn~., data = training, method = "class", control = rpart.control(minsplit =  params$minsplit[j], cp = params$cp[j], maxdepth = params$maxdepth[j], minbucket = params$minbucket[j]))
+  preds_class <- predict(model, testing, type = "class")
+  preds_prob <- predict(model, testing, type = "prob")
+  preds_prob <- ifelse(preds_prob[, 2] > 0.25, "1", "0")
+  conf_matrix_class <- table(preds_class, testing$churn, dnn = c("Real Value", "Predicted Value"))
+  conf_matrix_prob <- table(preds_prob, testing$churn, dnn = c("Real Value", "Predicted Value"))
+  params$accuracy_class[j] <- sum(diag(conf_matrix_class)) / sum(conf_matrix_class)
+  params$accuracy_prob[j] <- sum(diag(conf_matrix_prob)) / sum(conf_matrix_prob)
+}
+params[which(params$accuracy_class == max(params$accuracy_class)), ]
+params[which(params$accuracy_prob == max(params$accuracy_prob)), ]
+performance_data <- data.frame(parameter = c(rep("accuracy_class", nrow(params)), rep("accuracy_prob", nrow(params))), value = c(params$accuracy_class, params$accuracy_prob))
+ggplot(performance_data, aes(parameter, value, fill = parameter)) +
+  geom_boxplot() +
+  labs(x = "Accuracies", y = "Value", title = "Boxplots of Accuracies") +
+  theme_minimal()
+optimal_model <- rpart(churn~., data = df, method = "class", control = rpart.control(minsplit = params$minsplit[16], cp = params$cp[16], maxdepth = params$maxdepth[16], minbucket = params$minbucket[16]))
+library(rpart.plot)
+prp(optimal_model, type = 2, extra = 101, nn = T, shadow.col = "lightgreen", roundint = F)
+optimal_preds_class <- predict(optimal_model, testing, type = "class")
+optimal_conf_matrix_class <- table(optimal_preds_class, testing$churn, dnn = c("Real Value", "Predicted Value"))
+cost_per_customer <- sum(as.vector(optimal_conf_matrix_class) * confusion_cost_euross) / sum(optimal_conf_matrix_class)
+cat("Cost per customer:", cost_per_customer, "\n")
+
+importance_data <- data.frame(variable = as.factor(names(optimal_model$variable.importance)),
+                              importance = optimal_model$variable.importance)
+ggplot(importance_data, aes(reorder(variable, -importance), importance, fill = variable)) +
+  geom_col() +
+  labs(x = "Variable", y = "Importance", title = "Variable Importance") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1))
+library(pdp)
+pdp_plot <- partial(optimal_model, pred.var = "age", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Age') +
+  xlab('Age') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+library(fastshap)
+# Define the prediction function
+pred_function <- function(object, newdata) {
+  predict(object, newdata = newdata, type = "prob")[, "1"]
+}
+X = training[, -11]
+# Compute SHAP values
+shap_values <- fastshap::explain(
+  object = optimal_model,
+  X = X,
+  pred_wrapper = pred_function,
+  nsim = 50,
+  adjust = TRUE
+  )
+# View the SHAP values
+head(shap_values)
+# Prepare data for plotting
+library(reshape2)
+long_shap <- melt(shap_values)
+# SHAP summary plot
+ggplot(long_shap, aes(x = value, y = Var2)) +
+  geom_violin() +
+  ggtitle("SHAP Values for Decison Tree Model") +
+  xlab("SHAP value (impact on model output)") +
+  ylab("Feature") +
+  theme_minimal()
+# Compute mean absolute SHAP values
+mean_abs_shap <- colMeans(abs(shap_values))
+# Create a data frame for plotting
+shap_importance <- data.frame(
+  Feature = names(mean_abs_shap),
+  MeanAbsShap = mean_abs_shap
+)
+# Plot SHAP feature importance
+ggplot(shap_importance, aes(x = reorder(Feature, MeanAbsShap), y = MeanAbsShap)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  ggtitle("Feature Importance based on Mean Absolute SHAP Values") +
+  xlab("") +
+  ylab("Mean |SHAP value|") +
+  theme_minimal()
+# SHAP dependence plot for age
+shap_values <- as.data.frame(shap_values)
+ggplot(data = data.frame(
+  shap_value = shap_values$age,
+  feature_value = X$age
+), aes(x = feature_value, y = shap_value)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE) +
+  ggtitle('SHAP Dependence Plot for Age') +
+  xlab('Age') +
+  ylab('SHAP value') +
+  theme_minimal()
+example_customer <- data.frame(
+  credit_score = 650,                          # Example credit score
+  country = factor("FR", levels = c("FR", "DE", "ES")),  # Example country
+  gender = factor("M", levels = c("F", "M")),                 # Example gender
+  age = 35,                                   # Example age
+  tenure = 5,                                 # Example tenure in years
+  balance = 50000,                            # Example balance
+  products_number = 2,                        # Example number of products
+  credit_card = 1,  # Has a credit card (1: Yes, 0: No)
+  active_member = 1, # Is an active member (1: Yes, 0: No)
+  estimated_salary = 60000                    # Example estimated salary
+)
+print(example_customer)
+predict(optimal_model, example_customer, method = "class")
+shap_example <- fastshap::explain(
+  object = optimal_model, 
+  X = X,
+  pred_wrapper = pred_function, 
+  newdata = example_customer, 
+  nsim = 1000,
+  adjust = TRUE
+)
+print(shap_example)
+library(shapviz)
+shv <- shapviz(shap_example, 
+               X = example_customer, 
+               baseline = attr(shap_example, "baseline"))
+sv_waterfall(shv)
+sv_force(shv)
+
+```
+
+Using caret
+
+```{r}
+
+# Define grid for `cp` (the only tunable parameter in caret for rpart)
+params <- expand.grid(cp = seq(0.001, 0.1, 0.02))
+# Define trainControl for cross-validation
+train_control <- trainControl(method = "cv", number = 5, verboseIter = TRUE)
+# Train the decision tree model using caret
+caret_fit <- train(
+  churn ~ ., 
+  data = training, 
+  method = "rpart",
+  tuneGrid = params,
+  trControl = train_control
+)
+# View the best model's parameters
+print(caret_fit$bestTune)
+# Visualize the final model
+rpart.plot(caret_fit$finalModel, type = 2, extra = 101, nn = TRUE, shadow.col = "lightgreen", roundint = FALSE)
+# Predict probabilities on the testing dataset
+dt_prob <- predict(caret_fit, testing, type = "prob")
+# Use a custom threshold for classification
+threshold <- 0.25
+dt_pred <- ifelse(dt_prob[, 2] > threshold, "1", "0")
+dt_pred <- factor(dt_pred, levels = levels(testing$churn))
+# Compute confusion matrix and calculate cost
+conf_matrix <- confusionMatrix(dt_pred, testing$churn)$table
+cost <- sum(as.vector(conf_matrix) * confusion_cost_euross) / sum(conf_matrix)
+cat("Cost per customer:", cost, "\n")
+# Combine accuracy metrics into a dataframe
+performance_data <- data.frame(
+  parameter = rep("accuracy", length(caret_fit$resample$Accuracy)),
+  value = caret_fit$resample$Accuracy
+)
+# Plot boxplot of accuracy values
+ggplot(performance_data, aes(parameter, value, fill = parameter)) +
+  geom_boxplot() +
+  labs(x = "Accuracies", y = "Value", title = "Boxplot of Model Accuracy") +
+  theme_minimal()
+# Extract feature importances
+importance_data <- as.data.frame(varImp(caret_fit, scale = FALSE)$importance)
+importance_data$Feature <- rownames(importance_data)
+colnames(importance_data) <- c("Importance", "Feature")
+# Plot Feature Importances
+ggplot(importance_data, aes(x = reorder(Feature, Importance), y = Importance)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  ggtitle("Feature Importances from Decision Tree") +
+  xlab("") +
+  ylab("Importance") +
+  theme_minimal()
+pdp_plot <- partial(caret_fit, pred.var = "age", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Age') +
+  xlab('Age') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+
+```
+
+## Random Forest
+
+```{r}
+
+library(randomForest)
+# Define the parameter grid
+params <- expand.grid(
+  mtry = seq(2, ncol(training) - 1, 2),   # Number of variables randomly sampled at each split
+  ntree = seq(50, 500, 100)               # Number of trees
+)
+# Initialize storage for accuracy metrics
+params$accuracy_class <- NA
+params$accuracy_prob <- NA
+# Loop through the parameter grid
+for (j in 1:nrow(params)) {
+  # Train a random forest model with current hyperparameters
+  model <- randomForest(
+    churn ~ ., 
+    data = training, 
+    mtry = params$mtry[j], 
+    ntree = params$ntree[j], 
+    importance = TRUE
+  )
+  # Predict class and probabilities on testing data
+  preds_class <- predict(model, testing, type = "class")
+  preds_prob <- predict(model, testing, type = "prob")[, 2]  # Probabilities for class "1"
+  # Convert probabilities to binary classes based on a threshold
+  preds_prob_class <- ifelse(preds_prob > 0.25, "1", "0")
+  preds_prob_class <- factor(preds_prob_class, levels = levels(testing$churn))
+  # Compute confusion matrices
+  conf_matrix_class <- table(preds_class, testing$churn, dnn = c("Real Value", "Predicted Value"))
+  conf_matrix_prob <- table(preds_prob_class, testing$churn, dnn = c("Real Value", "Predicted Value"))
+  # Compute accuracy metrics
+  params$accuracy_class[j] <- sum(diag(conf_matrix_class)) / sum(conf_matrix_class)
+  params$accuracy_prob[j] <- sum(diag(conf_matrix_prob)) / sum(conf_matrix_prob)
+}
+# Find the best hyperparameters based on accuracy
+best_class_params <- params[which.max(params$accuracy_class), ]
+best_prob_params <- params[which.max(params$accuracy_prob), ]
+print(best_class_params)
+print(best_prob_params)
+# Plot boxplots of accuracies
+performance_data <- data.frame(
+  parameter = c(rep("accuracy_class", nrow(params)), rep("accuracy_prob", nrow(params))),
+  value = c(params$accuracy_class, params$accuracy_prob)
+)
+ggplot(performance_data, aes(parameter, value, fill = parameter)) +
+  geom_boxplot() +
+  labs(x = "Accuracies", y = "Value", title = "Boxplots of Accuracies") +
+  theme_minimal()
+# Train the optimal model on the entire training dataset
+optimal_model <- randomForest(
+  churn ~ ., 
+  data = training, 
+  mtry = best_class_params$mtry, 
+  ntree = best_class_params$ntree, 
+  importance = TRUE
+)
+# Plot variable importance
+varImpPlot(optimal_model)
+# Evaluate the optimal model on the testing set
+optimal_preds_class <- predict(optimal_model, testing, type = "class")
+optimal_conf_matrix_class <- table(optimal_preds_class, testing$churn, dnn = c("Real Value", "Predicted Value"))
+# Compute cost per customer
+confusion_cost_euross <- c(0, 50, 300, 120)  # TN, FP, FN, TP costs
+cost_per_customer <- sum(as.vector(optimal_conf_matrix_class) * confusion_cost_euross) / sum(optimal_conf_matrix_class)
+cat("Cost per customer:", cost_per_customer, "\n")
+pdp_plot <- partial(optimal_model, pred.var = "balance", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Balance') +
+  xlab('Balance') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+pdp_plot <- partial(optimal_model, pred.var = "estimated_salary", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Estimated Salary') +
+  xlab('Estimated Salary') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+pdp_plot <- partial(optimal_model, pred.var = "credit_score", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Credit Score') +
+  xlab('Credit Score') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+
+# Define the prediction function
+pred_function <- function(object, newdata) {
+  predict(object, newdata = newdata, type = "prob")[, "1"]
+}
+X = training[, -11]
+# Compute SHAP values
+shap_values <- fastshap::explain(
+  object = optimal_model,
+  X = X,
+  pred_wrapper = pred_function,
+  nsim = 50,
+  adjust = TRUE
+  )
+# View the SHAP values
+head(shap_values)
+# Prepare data for plotting
+library(reshape2)
+long_shap <- melt(shap_values)
+# SHAP summary plot
+ggplot(long_shap, aes(x = value, y = Var2)) +
+  geom_violin() +
+  ggtitle("SHAP Values for Random Forest Model") +
+  xlab("SHAP value (impact on model output)") +
+  ylab("Feature") +
+  theme_minimal()
+# Compute mean absolute SHAP values
+mean_abs_shap <- colMeans(abs(shap_values))
+# Create a data frame for plotting
+shap_importance <- data.frame(
+  Feature = names(mean_abs_shap),
+  MeanAbsShap = mean_abs_shap
+)
+# Plot SHAP feature importance
+ggplot(shap_importance, aes(x = reorder(Feature, MeanAbsShap), y = MeanAbsShap)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  ggtitle("Feature Importance based on Mean Absolute SHAP Values") +
+  xlab("") +
+  ylab("Mean |SHAP value|") +
+  theme_minimal()
+# SHAP dependence plot for balance
+shap_values <- as.data.frame(shap_values)
+ggplot(data = data.frame(
+  shap_value = shap_values$balance,
+  feature_value = X$balance
+), aes(x = feature_value, y = shap_value)) +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "loess", se = FALSE) +
+  ggtitle('SHAP Dependence Plot for Balance') +
+  xlab('Balance') +
+  ylab('SHAP value') +
+  theme_minimal()
+example_customer <- data.frame(
+  credit_score = 650,                          # Example credit score
+  country = factor("FR", levels = c("FR", "DE", "ES")),  # Example country
+  gender = factor("M", levels = c("F", "M")),                 # Example gender
+  age = 35,                                   # Example age
+  tenure = 5,                                 # Example tenure in years
+  balance = 50000,                            # Example balance
+  products_number = 2,                        # Example number of products
+  credit_card = 1,  # Has a credit card (1: Yes, 0: No)
+  active_member = 1, # Is an active member (1: Yes, 0: No)
+  estimated_salary = 60000                    # Example estimated salary
+)
+print(example_customer)
+predict(optimal_model, example_customer, method = "class")
+shap_example <- fastshap::explain(
+  object = optimal_model, 
+  X = X,
+  pred_wrapper = pred_function, 
+  newdata = example_customer, 
+  nsim = 1000,
+  adjust = TRUE
+)
+print(shap_example)
+library(shapviz)
+shv <- shapviz(shap_example, 
+               X = example_customer, 
+               baseline = attr(shap_example, "baseline"))
+sv_waterfall(shv)
+sv_force(shv)
+
+```
+
+Using caret
+
+```{r}
+
+# Rename levels of churn variable to valid names
+training_temp$churn <- factor(training$churn, levels = c("0", "1"), labels = c("No", "Yes"))
+testing_temp$churn <- factor(testing$churn, levels = c("0", "1"), labels = c("No", "Yes"))
+# Define the cost-sensitive evaluation function
+EconomicCost <- function(data, lev = NULL, model = NULL) {
+  predicted <- data$pred 
+  actual <- data$obs
+  confusion_matrix <- confusionMatrix(predicted, actual)$table
+  cost <- sum(as.vector(confusion_matrix) * cost_matrix) / sum(confusion_matrix)
+  names(cost) <- c("EconomicCost")
+  cost
+}
+# Define the cost matrix (TN, FP, FN, TP)
+cost_matrix <- c(0, 50, 300, 120)
+# Train control with custom summary function for cost-sensitive learning
+train_control <- trainControl(
+  method = "cv", 
+  number = 5, 
+  classProbs = TRUE, 
+  summaryFunction = EconomicCost, 
+  verboseIter = TRUE
+)
+# Train a Random Forest model using Caret
+rf_model <- train(
+  churn ~ ., 
+  method = "rf", 
+  data = training_temp, 
+  preProcess = c("center", "scale"),
+  ntree = 200, 
+  cutoff = c(0.7, 0.3),  # Adjusting class weights
+  tuneGrid = expand.grid(mtry = c(6, 8, 10)), 
+  metric = "EconomicCost", 
+  maximize = FALSE, 
+  trControl = train_control
+)
+# Variable Importance Plot
+rf_importance <- varImp(rf_model, scale = FALSE)
+plot(rf_importance, scales = list(y = list(cex = 0.95)))
+# Evaluate the model's cost on the testing set
+rf_predictions <- predict(rf_model, newdata = testing_temp)
+confusion_matrix <- confusionMatrix(factor(rf_predictions), testing_temp$churn)$table
+overall_cost <- sum(as.vector(confusion_matrix) * cost_matrix) / sum(confusion_matrix)
+cat("Overall Cost per Customer:", overall_cost, "\n")
+# Adjust the threshold for classification
+threshold <- 0.25
+rf_probabilities <- predict(rf_model, newdata = testing_temp, type = "prob")
+rf_adjusted_predictions <- rep("No", nrow(testing_temp))  # Default to "No Churn"
+rf_adjusted_predictions[which(rf_probabilities[, 2] > threshold)] <- "Yes"  # Assign "Churn" based on threshold
+confusion_matrix_threshold <- confusionMatrix(factor(rf_adjusted_predictions), testing_temp$churn)$table
+threshold_cost <- sum(as.vector(confusion_matrix_threshold) * cost_matrix) / sum(confusion_matrix_threshold)
+cat("Cost per Customer with Threshold 0.25:", threshold_cost, "\n")
+pdp_plot <- partial(rf_model, pred.var = "balance", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Balance') +
+  xlab('Balance') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+pdp_plot <- partial(rf_model, pred.var = "estimated_salary", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Estimated Salary') +
+  xlab('Estimated Salary') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+pdp_plot <- partial(rf_model, pred.var = "credit_score", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Credit Score') +
+  xlab('Credit Score') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+
+```
+
+Use sub-sampling
+
+```{r}
+
+# Rename levels of churn variable to valid names
+training_temp$churn <- factor(training$churn, levels = c("0", "1"), labels = c("No", "Yes"))
+testing_temp$churn <- factor(testing$churn, levels = c("0", "1"), labels = c("No", "Yes"))
+# Define the cost-sensitive evaluation function
+EconomicCost <- function(data, lev = NULL, model = NULL) {
+  predicted <- data$pred 
+  actual <- data$obs
+  confusion_matrix <- confusionMatrix(predicted, actual)$table
+  cost <- sum(as.vector(confusion_matrix) * cost_matrix) / sum(confusion_matrix)
+  names(cost) <- c("EconomicCost")
+  cost
+}
+# Define the cost matrix (TN, FP, FN, TP)
+cost_matrix <- c(0, 50, 300, 120)
+# Train control with custom summary function for cost-sensitive learning
+train_control <- trainControl(
+  method = "cv", 
+  number = 5, 
+  classProbs = TRUE, 
+  summaryFunction = EconomicCost, 
+  verboseIter = TRUE
+)
+train_control$sampling <- "smote"
+# Train a Random Forest model using Caret
+rf_model <- train(
+  churn ~ ., 
+  method = "rf", 
+  data = training_temp, 
+  preProcess = c("center", "scale"),
+  ntree = 200, 
+  cutoff = c(0.7, 0.3),  # Adjusting class weights
+  tuneGrid = expand.grid(mtry = c(6, 8, 10)), 
+  metric = "EconomicCost", 
+  maximize = FALSE, 
+  trControl = train_control
+)
+# Variable Importance Plot
+rf_importance <- varImp(rf_model, scale = FALSE)
+plot(rf_importance, scales = list(y = list(cex = 0.95)))
+# Evaluate the model's cost on the testing set
+rf_predictions <- predict(rf_model, newdata = testing_temp)
+confusion_matrix <- confusionMatrix(factor(rf_predictions), testing_temp$churn)$table
+overall_cost <- sum(as.vector(confusion_matrix) * cost_matrix) / sum(confusion_matrix)
+cat("Overall Cost per Customer:", overall_cost, "\n")
+# Adjust the threshold for classification
+threshold <- 0.25
+rf_probabilities <- predict(rf_model, newdata = testing_temp, type = "prob")
+rf_adjusted_predictions <- rep("No", nrow(testing_temp))  # Default to "No Churn"
+rf_adjusted_predictions[which(rf_probabilities[, 2] > threshold)] <- "Yes"  # Assign "Churn" based on threshold
+# Create rf_pred with 1 for "Yes" and 0 for "No"
+rf_pred <- ifelse(rf_adjusted_predictions == "Yes", 1, 0)
+confusion_matrix_threshold <- confusionMatrix(factor(rf_adjusted_predictions), testing_temp$churn)$table
+threshold_cost <- sum(as.vector(confusion_matrix_threshold) * cost_matrix) / sum(confusion_matrix_threshold)
+cat("Cost per Customer with Threshold 0.25:", threshold_cost, "\n")
+pdp_plot <- partial(rf_model, pred.var = "age", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Age') +
+  xlab('Age') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+
+```
+
+## Gradient Boosting
+
+```{r}
+library(gbm)
+# Define the parameter grid
+params <- expand.grid(
+  n.trees = seq(50, 500, 100),  # Number of trees
+  interaction.depth = seq(2, 5, 1),  # Depth of each tree
+  shrinkage = c(0.01, 0.1),  # Learning rate
+  n.minobsinnode = c(10, 20)  # Minimum number of observations in a node
+)
+# Initialize storage for accuracy metrics
+params$accuracy_class <- NA
+params$accuracy_prob <- NA
+# Convert churn to numeric {0, 1}
+training_temp$churn <- as.numeric(as.character(training$churn))
+testing_temp$churn <- as.numeric(as.character(testing$churn))
+# Loop through the parameter grid
+for (j in 1:nrow(params)) {
+  # Train a gradient boosting model with current hyperparameters
+  model <- gbm(
+    formula = churn ~ ., 
+    data = training_temp,
+    distribution = "bernoulli",  # For binary classification
+    n.trees = params$n.trees[j], 
+    interaction.depth = params$interaction.depth[j], 
+    shrinkage = params$shrinkage[j], 
+    n.minobsinnode = params$n.minobsinnode[j],
+    verbose = FALSE
+  )
+  # Predict probabilities on testing data
+  preds_prob <- predict(model, newdata = testing_temp, n.trees = params$n.trees[j], type = "response")
+  # Convert probabilities to binary classes based on a threshold
+  preds_prob_class <- ifelse(preds_prob > 0.25, "1", "0")
+  preds_prob_class <- factor(preds_prob_class, levels = c("0", "1"))
+  # Predict class directly (rounding probabilities to 0 or 1)
+  preds_class <- ifelse(preds_prob > 0.5, "1", "0")
+  preds_class <- factor(preds_class, levels = c("0", "1"))
+  # Compute confusion matrices
+  conf_matrix_class <- table(preds_class, testing_temp$churn, dnn = c("Real Value", "Predicted Value"))
+  conf_matrix_prob <- table(preds_prob_class, testing_temp$churn, dnn = c("Real Value", "Predicted Value"))
+  # Compute accuracy metrics
+  params$accuracy_class[j] <- sum(diag(conf_matrix_class)) / sum(conf_matrix_class)
+  params$accuracy_prob[j] <- sum(diag(conf_matrix_prob)) / sum(conf_matrix_prob)
+}
+# Find the best hyperparameters based on accuracy
+best_class_params <- params[which.max(params$accuracy_class), ]
+best_prob_params <- params[which.max(params$accuracy_prob), ]
+print(best_class_params)
+print(best_prob_params)
+# Plot boxplots of accuracies
+performance_data <- data.frame(
+  parameter = c(rep("accuracy_class", nrow(params)), rep("accuracy_prob", nrow(params))),
+  value = c(params$accuracy_class, params$accuracy_prob)
+)
+ggplot(performance_data, aes(parameter, value, fill = parameter)) +
+  geom_boxplot() +
+  labs(x = "Accuracies", y = "Value", title = "Boxplots of Accuracies") +
+  theme_minimal()
+# Train the optimal model on the entire training_temp dataset
+optimal_model <- gbm(
+  formula = churn ~ ., 
+  data = training_temp,
+  distribution = "bernoulli",
+  n.trees = best_class_params$n.trees,
+  interaction.depth = best_class_params$interaction.depth,
+  shrinkage = best_class_params$shrinkage,
+  n.minobsinnode = best_class_params$n.minobsinnode,
+  verbose = FALSE
+)
+# Plot variable importance
+summary(optimal_model, las = 2)
+# Evaluate the optimal model on the testing_temp set
+optimal_preds_prob <- predict(optimal_model, newdata = testing_temp, n.trees = best_class_params$n.trees, type = "response")
+optimal_preds_class <- ifelse(optimal_preds_prob > 0.5, "1", "0")
+optimal_preds_class <- factor(optimal_preds_class, levels = c("0", "1"))
+# Compute confusion matrix
+optimal_conf_matrix_class <- table(optimal_preds_class, testing_temp$churn, dnn = c("Real Value", "Predicted Value"))
+# Compute cost per customer
+confusion_cost_euross <- c(0, 50, 300, 120)  # TN, FP, FN, TP costs
+cost_per_customer <- sum(as.vector(optimal_conf_matrix_class) * confusion_cost_euross) / sum(optimal_conf_matrix_class)
+cat("Cost per customer:", cost_per_customer, "\n")
+
+```
+
+Using caret
+
+```{r}
+
+library(xgboost)
+# Create new variables for temporary datasets
+training_temp_2 <- training
+testing_temp_2 <- testing
+# Ensure the churn variable has valid factor levels in the new datasets
+training_temp_2$churn <- factor(training_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+testing_temp_2$churn <- factor(testing_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+# Define a grid for the hyperparameters
+xgb_grid <- expand.grid(
+  nrounds = c(500, 1000),
+  eta = c(0.01, 0.001),  # Learning rate
+  max_depth = c(2, 4, 6),
+  gamma = 1,
+  colsample_bytree = c(0.2, 0.4),
+  min_child_weight = c(1, 5),
+  subsample = 1
+)
+# Define the trainControl object
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  classProbs = TRUE,
+  summaryFunction = EconomicCost,  # Custom cost function
+  verboseIter = TRUE
+)
+# Train the XGBoost model using Caret
+xgb_model <- train(
+  churn ~ ., 
+  data = training_temp_2,
+  trControl = ctrl,
+  metric = "EconomicCost",
+  maximize = FALSE,
+  tuneGrid = xgb_grid,
+  preProcess = c("center", "scale"),
+  method = "xgbTree"
+)
+# Display the trained model
+print(xgb_model)
+# Variable importance
+xgb_imp <- varImp(xgb_model, scale = FALSE)
+plot(xgb_imp, scales = list(y = list(cex = 0.95)))
+# Prediction and cost computation
+threshold <- 0.2
+xgb_prob <- predict(xgb_model, newdata = testing_temp_2, type = "prob")
+xgb_pred <- rep("No", nrow(testing_temp_2))
+xgb_pred[which(xgb_prob[, 2] > threshold)] <- "Yes"
+# Create Xgb_pred with 1 for "Yes" and 0 for "No"
+Xgb_pred <- ifelse(xgb_pred == "Yes", 1, 0)
+xgb_pred <- factor(xgb_pred, levels = levels(testing_temp_2$churn))
+# Confusion matrix
+conf_matrix <- confusionMatrix(xgb_pred, testing_temp_2$churn)$table
+# Compute cost per customer
+cost.unit <- c(0, 50, 300, 120)  # TN, FP, FN, TP costs
+cost_per_customer <- sum(as.vector(conf_matrix) * cost.unit) / sum(conf_matrix)
+# Output results
+cat("Cost per customer:", cost_per_customer, "\n")
+pdp_plot <- partial(xgb_model, pred.var = "age", n.trees = best_class_params$n.trees, grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Age') +
+  xlab('Age') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+accuracy <- sum(diag(conf_matrix)) / sum(conf_matrix)
+print(accuracy)
+
+```
+
+Use sub-sampling
+
+```{r}
+
+# Create new variables for temporary datasets
+training_temp_2 <- training
+testing_temp_2 <- testing
+# Ensure the churn variable has valid factor levels in the new datasets
+training_temp_2$churn <- factor(training_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+testing_temp_2$churn <- factor(testing_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+# Define a grid for the hyperparameters
+xgb_grid <- expand.grid(
+  nrounds = c(500, 1000),
+  eta = c(0.01, 0.001),  # Learning rate
+  max_depth = c(2, 4, 6),
+  gamma = 1,
+  colsample_bytree = c(0.2, 0.4),
+  min_child_weight = c(1, 5),
+  subsample = 1
+)
+# Define the trainControl object
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  classProbs = TRUE,
+  summaryFunction = EconomicCost,  # Custom cost function
+  verboseIter = TRUE
+)
+ctrl$sampling <- "rose"
+# Train the XGBoost model using Caret
+xgb_model <- train(
+  churn ~ ., 
+  data = training_temp_2,
+  trControl = ctrl,
+  metric = "EconomicCost",
+  maximize = FALSE,
+  tuneGrid = xgb_grid,
+  preProcess = c("center", "scale"),
+  method = "xgbTree"
+)
+# Display the trained model
+print(xgb_model)
+# Variable importance
+xgb_imp <- varImp(xgb_model, scale = FALSE)
+plot(xgb_imp, scales = list(y = list(cex = 0.95)))
+# Prediction and cost computation
+threshold <- 0.2
+xgb_prob <- predict(xgb_model, newdata = testing_temp_2, type = "prob")
+xgb_pred <- rep("No", nrow(testing_temp_2))
+xgb_pred[which(xgb_prob[, 2] > threshold)] <- "Yes"
+xgb_pred <- factor(xgb_pred, levels = levels(testing_temp_2$churn))
+# Confusion matrix
+conf_matrix <- confusionMatrix(xgb_pred, testing_temp_2$churn)$table
+# Compute cost per customer
+cost.unit <- c(0, 50, 300, 120)  # TN, FP, FN, TP costs
+cost_per_customer <- sum(as.vector(conf_matrix) * cost.unit) / sum(conf_matrix)
+# Output results
+cat("Cost per customer:", cost_per_customer, "\n")
+pdp_plot <- partial(xgb_model, pred.var = "age", grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training) +
+  ggtitle('Partial Dependence Plot for Age') +
+  xlab('Age') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+
+```
+
+## Light GBM
+
+```{r}
+
+library(lightgbm)
+# Prepare data
+training_matrix <- as.matrix(training_temp_2[, -ncol(training_temp_2)])
+training_label <- as.numeric(training_temp_2$churn) - 1
+testing_matrix <- as.matrix(testing_temp_2[, -ncol(testing_temp_2)])
+testing_label <- as.numeric(testing_temp_2$churn) - 1
+# Define parameter grid
+lgb_grid <- expand.grid(
+  nrounds = c(500, 1000), 
+  learning_rate = c(0.01, 0.001), 
+  num_leaves = c(15, 31), 
+  min_data_in_leaf = c(20, 50)
+)
+# Initialize results
+results <- lgb_grid
+results$accuracy <- NA
+# Loop through parameter grid
+for (i in 1:nrow(lgb_grid)) {
+  params <- list(
+    objective = "binary",
+    metric = "binary_error",
+    learning_rate = lgb_grid$learning_rate[i],
+    num_leaves = lgb_grid$num_leaves[i],
+    min_data_in_leaf = lgb_grid$min_data_in_leaf[i]
+  )
+  # Train model
+  lgb_train <- lgb.Dataset(data = training_matrix, label = training_label)
+  model <- lgb.train(
+    params = params,
+    data = lgb_train,
+    nrounds = lgb_grid$nrounds[i],
+    verbose = -1
+  )
+  # Predict on testing data
+  preds <- predict(model, testing_matrix)
+  pred_class <- ifelse(preds > 0.5, 1, 0)
+  # Compute accuracy
+  accuracy <- mean(pred_class == testing_label)
+  results$accuracy[i] <- accuracy
+}
+# Best parameters
+best_params <- results[which.max(results$accuracy), ]
+print(best_params)
+# Train optimal model
+optimal_params <- list(
+  objective = "binary",
+  metric = "binary_error",
+  learning_rate = best_params$learning_rate,
+  num_leaves = best_params$num_leaves,
+  min_data_in_leaf = best_params$min_data_in_leaf
+)
+optimal_model <- lgb.train(
+  params = optimal_params,
+  data = lgb.Dataset(data = training_matrix, label = training_label),
+  nrounds = best_params$nrounds,
+  verbose = -1
+)
+# Evaluate optimal model
+optimal_preds <- predict(optimal_model, testing_matrix)
+optimal_pred_class <- ifelse(optimal_preds > 0.5, 1, 0)
+# Compute confusion matrix and cost
+conf_matrix <- table(
+  Predicted = optimal_pred_class,
+  Actual = testing_label
+)
+cost.unit <- c(0, 50, 300, 120)  # TN, FP, FN, TP costs
+cost_per_customer <- sum(as.vector(conf_matrix) * cost.unit) / sum(conf_matrix)
+cat("Cost per customer:", cost_per_customer, "\n")
+
+```
+
+## Ensemble
+
+```{r}
+
+# Define the ensemble mode function for classification
+ensemble_mode <- function(predictions) {
+  unique_predictions <- unique(predictions)
+  unique_predictions[which.max(tabulate(match(predictions, unique_predictions)))]
+}
+ensemble_pred <- apply(data.frame(qda_pred, rf_pred, Xgb_pred), 1, ensemble_mode)
+conf_matrix <- confusionMatrix(factor(ensemble_pred), testing$churn)$table
+cost_per_customer <- sum(as.vector(conf_matrix) * cost.unit) / sum(conf_matrix)
+# Output results
+cat("Cost per customer:", cost_per_customer, "\n")
+
+```
+
+# Feature Selection
+
+```{r}
+
+# Define the parameter grid
+params <- expand.grid(
+  mtry = seq(2, ncol(training) - 1, 2),   # Number of variables randomly sampled at each split
+  ntree = seq(50, 500, 100)               # Number of trees
+)
+# Initialize storage for accuracy metrics
+params$accuracy_class <- NA
+params$accuracy_prob <- NA
+# Loop through the parameter grid
+for (j in 1:nrow(params)) {
+  # Train a random forest model with current hyperparameters
+  model <- randomForest(
+    churn ~ ., 
+    data = training, 
+    mtry = params$mtry[j], 
+    ntree = params$ntree[j], 
+    importance = TRUE
+  )
+  # Predict class and probabilities on testing data
+  preds_class <- predict(model, testing, type = "class")
+  preds_prob <- predict(model, testing, type = "prob")[, 2]  # Probabilities for class "1"
+  # Convert probabilities to binary classes based on a threshold
+  preds_prob_class <- ifelse(preds_prob > 0.25, "1", "0")
+  preds_prob_class <- factor(preds_prob_class, levels = levels(testing$churn))
+  # Compute confusion matrices
+  conf_matrix_class <- table(preds_class, testing$churn, dnn = c("Real Value", "Predicted Value"))
+  conf_matrix_prob <- table(preds_prob_class, testing$churn, dnn = c("Real Value", "Predicted Value"))
+  # Compute accuracy metrics
+  params$accuracy_class[j] <- sum(diag(conf_matrix_class)) / sum(conf_matrix_class)
+  params$accuracy_prob[j] <- sum(diag(conf_matrix_prob)) / sum(conf_matrix_prob)
+}
+# Find the best hyperparameters based on accuracy
+best_class_params <- params[which.max(params$accuracy_class), ]
+best_prob_params <- params[which.max(params$accuracy_prob), ]
+print(best_class_params)
+print(best_prob_params)
+# Plot boxplots of accuracies
+performance_data <- data.frame(
+  parameter = c(rep("accuracy_class", nrow(params)), rep("accuracy_prob", nrow(params))),
+  value = c(params$accuracy_class, params$accuracy_prob)
+)
+ggplot(performance_data, aes(parameter, value, fill = parameter)) +
+  geom_boxplot() +
+  labs(x = "Accuracies", y = "Value", title = "Boxplots of Accuracies") +
+  theme_minimal()
+# Train the optimal model on the entire df
+optimal_model <- randomForest(
+  churn ~ ., 
+  data = df, 
+  mtry = best_class_params$mtry, 
+  ntree = best_class_params$ntree, 
+  importance = TRUE
+)
+# Get feature importance
+importance_df <- as.data.frame(importance(optimal_model))
+# Select important features based on a threshold
+selected_features_rf <- rownames(importance_df)[importance_df$MeanDecreaseGini > 100]
+cat("Selected features based on Random Forest importance:\n")
+print(selected_features_rf)
+# Final Selected Features
+print("Final selected features:")
+print(selected_features_rf)
+# Multiple Regression Feature Selection with Stepwise Regression
+# Fit the initial logistic regression model with all predictors
+# We use churn as the target variable and all other features as predictors
+lr_results <- glm(churn ~ ., family = binomial(link = "logit"), data = df)
+# Perform Stepwise Selection using AIC
+stepwise_model <- stepAIC(lr_results, direction = "both", trace = FALSE)
+# Selected Features
+selected_features_regression <- names(stepwise_model$coefficients)[-1]  # Exclude the intercept
+cat("Selected features based on Stepwise Logistic Regression:\n")
+print(selected_features_regression)
+# Final Model with Selected Features
+# Check for missing features in the cleaned dataset
+missing_features <- setdiff(selected_features_regression, names(df))
+if(length(missing_features) > 0) {
+  cat("The following selected features are missing in the cleaned dataset:\n")
+  print(missing_features)
+}
+# Remove missing features from the selected features list
+selected_features_regression_cleaned <- setdiff(selected_features_regression, missing_features)
+# Fit the model with the cleaned list of selected features
+final_model <- glm(churn ~ ., 
+                   data = df[, c("churn", selected_features_regression_cleaned)], 
+                   family = binomial(link = logit))
+# View the model summary
+summary(final_model)
+
+```
+
+## Testing the Selected Features from Multiple Regression using Xgboosting
+
+```{r}
+# Use the selected features from GLM model
+selected_features <- c("credit_score", "age", "balance", "active_member", "tenure", "products_number")
+# Subset the dataset for XGBoost
+df_xgb <- df[, c("churn", selected_features)]
+training_xgb <- training[, c("churn", selected_features)]
+testing_xgb <- testing[, c("churn", selected_features)]
+# Create new variables for temporary datasets
+training_temp_2 <- training_xgb
+testing_temp_2 <- testing_xgb
+# Ensure the churn variable has valid factor levels in the new datasets
+training_temp_2$churn <- factor(training_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+testing_temp_2$churn <- factor(testing_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+# Define a grid for the hyperparameters
+xgb_grid <- expand.grid(
+  nrounds = c(500, 1000),
+  eta = c(0.01, 0.001),  # Learning rate
+  max_depth = c(2, 4, 6),
+  gamma = 1,
+  colsample_bytree = c(0.2, 0.4),
+  min_child_weight = c(1, 5),
+  subsample = 1
+)
+# Define the trainControl object
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  classProbs = TRUE,
+  summaryFunction = EconomicCost,  # Custom cost function
+  verboseIter = TRUE
+)
+# Train the XGBoost model using Caret
+xgb_model <- train(
+  churn ~ ., 
+  data = training_temp_2,
+  trControl = ctrl,
+  metric = "EconomicCost",
+  maximize = FALSE,
+  tuneGrid = xgb_grid,
+  preProcess = c("center", "scale"),
+  method = "xgbTree"
+)
+# Display the trained model
+print(xgb_model)
+# Variable importance
+xgb_imp <- varImp(xgb_model, scale = FALSE)
+plot(xgb_imp, scales = list(y = list(cex = 0.95)))
+# Prediction and cost computation
+threshold <- 0.2
+xgb_prob <- predict(xgb_model, newdata = testing_temp_2, type = "prob")
+xgb_pred <- rep("No", nrow(testing_temp_2))
+xgb_pred[which(xgb_prob[, 2] > threshold)] <- "Yes"
+# Create Xgb_pred with 1 for "Yes" and 0 for "No"
+Xgb_pred <- ifelse(xgb_pred == "Yes", 1, 0)
+xgb_pred <- factor(xgb_pred, levels = levels(testing_temp_2$churn))
+# Confusion matrix
+conf_matrix <- confusionMatrix(xgb_pred, testing_temp_2$churn)$table
+# Compute cost per customer
+cost.unit <- c(0, 50, 300, 120)  # TN, FP, FN, TP costs
+cost_per_customer <- sum(as.vector(conf_matrix) * cost.unit) / sum(conf_matrix)
+# Output results
+cat("Cost per customer:", cost_per_customer, "\n")
+pdp_plot <- partial(xgb_model, pred.var = "age", n.trees = best_class_params$n.trees, grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training_xgb) +
+  ggtitle('Partial Dependence Plot for Age') +
+  xlab('Age') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+accuracy <- sum(diag(conf_matrix)) / sum(conf_matrix)
+print(accuracy)
+print(accuracy)
+
+```
+
+## Testing the Selected Features from Random Forests using Xgboosting
+
+```{r, warning=FALSE}
+# Create a new dataset with selected features
+data_rf <- df[, c("churn", selected_features_rf)]
+training_rf <- training[, c("churn", selected_features_rf)]
+testing_rf <- testing[, c("churn", selected_features_rf)]
+# Create new variables for temporary datasets
+training_temp_2 <- training_rf
+testing_temp_2 <- testing_rf
+# Ensure the churn variable has valid factor levels in the new datasets
+training_temp_2$churn <- factor(training_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+testing_temp_2$churn <- factor(testing_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+# Define a grid for the hyperparameters
+xgb_grid <- expand.grid(
+  nrounds = c(500, 1000),
+  eta = c(0.01, 0.001),  # Learning rate
+  max_depth = c(2, 4, 6),
+  gamma = 1,
+  colsample_bytree = c(0.2, 0.4),
+  min_child_weight = c(1, 5),
+  subsample = 1
+)
+# Define the trainControl object
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  classProbs = TRUE,
+  summaryFunction = EconomicCost,  # Custom cost function
+  verboseIter = TRUE
+)
+# Train the XGBoost model using Caret
+xgb_model <- train(
+  churn ~ ., 
+  data = training_temp_2,
+  trControl = ctrl,
+  metric = "EconomicCost",
+  maximize = FALSE,
+  tuneGrid = xgb_grid,
+  preProcess = c("center", "scale"),
+  method = "xgbTree"
+)
+# Display the trained model
+print(xgb_model)
+# Variable importance
+xgb_imp <- varImp(xgb_model, scale = FALSE)
+plot(xgb_imp, scales = list(y = list(cex = 0.95)))
+# Prediction and cost computation
+threshold <- 0.2
+xgb_prob <- predict(xgb_model, newdata = testing_temp_2, type = "prob")
+xgb_pred <- rep("No", nrow(testing_temp_2))
+xgb_pred[which(xgb_prob[, 2] > threshold)] <- "Yes"
+# Create Xgb_pred with 1 for "Yes" and 0 for "No"
+Xgb_pred <- ifelse(xgb_pred == "Yes", 1, 0)
+xgb_pred <- factor(xgb_pred, levels = levels(testing_temp_2$churn))
+# Confusion matrix
+conf_matrix <- confusionMatrix(xgb_pred, testing_temp_2$churn)$table
+# Compute cost per customer
+cost.unit <- c(0, 50, 300, 120)  # TN, FP, FN, TP costs
+cost_per_customer <- sum(as.vector(conf_matrix) * cost.unit) / sum(conf_matrix)
+# Output results
+cat("Cost per customer:", cost_per_customer, "\n")
+pdp_plot <- partial(xgb_model, pred.var = "age", n.trees = best_class_params$n.trees, grid.resolution = 20, prob = TRUE, which.class = 2)
+# Plot the Partial Dependence Plot
+autoplot(pdp_plot, rug = TRUE, train = training_rf) +
+  ggtitle('Partial Dependence Plot for Age') +
+  xlab('Age') +
+  ylab('Predicted Probability of Churn') +
+  theme_minimal()
+accuracy <- sum(diag(conf_matrix)) / sum(conf_matrix)
+print(accuracy)
+
+```
+
+```{r}
+
+# Trying the worse subset of variables
+selected_features_rf_2 <- rownames(importance_df)[importance_df$MeanDecreaseGini < 300]
+# Create a new dataset with selected features
+data_rf_2 <- df[, c("churn", selected_features_rf_2)]
+training_rf_2 <- training[, c("churn", selected_features_rf_2)]
+testing_rf_2 <- testing[, c("churn", selected_features_rf_2)]
+# Create new variables for temporary datasets
+training_temp_2 <- training_rf_2
+testing_temp_2 <- testing_rf_2
+# Ensure the churn variable has valid factor levels in the new datasets
+training_temp_2$churn <- factor(training_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+testing_temp_2$churn <- factor(testing_temp_2$churn, levels = c(0, 1), labels = c("No", "Yes"))
+# Define a grid for the hyperparameters
+xgb_grid <- expand.grid(
+  nrounds = c(500, 1000),
+  eta = c(0.01, 0.001),  # Learning rate
+  max_depth = c(2, 4, 6),
+  gamma = 1,
+  colsample_bytree = c(0.2, 0.4),
+  min_child_weight = c(1, 5),
+  subsample = 1
+)
+# Define the trainControl object
+ctrl <- trainControl(
+  method = "cv",
+  number = 5,
+  classProbs = TRUE,
+  summaryFunction = EconomicCost,  # Custom cost function
+  verboseIter = TRUE
+)
+# Train the XGBoost model using Caret
+xgb_model <- train(
+  churn ~ ., 
+  data = training_temp_2,
+  trControl = ctrl,
+  metric = "EconomicCost",
+  maximize = FALSE,
+  tuneGrid = xgb_grid,
+  preProcess = c("center", "scale"),
+  method = "xgbTree"
+)
+# Display the trained model
+print(xgb_model)
+# Variable importance
+xgb_imp <- varImp(xgb_model, scale = FALSE)
+plot(xgb_imp, scales = list(y = list(cex = 0.95)))
+# Prediction and cost computation
+threshold <- 0.2
+xgb_prob <- predict(xgb_model, newdata = testing_temp_2, type = "prob")
+xgb_pred <- rep("No", nrow(testing_temp_2))
+xgb_pred[which(xgb_prob[, 2] > threshold)] <- "Yes"
+# Create Xgb_pred with 1 for "Yes" and 0 for "No"
+Xgb_pred <- ifelse(xgb_pred == "Yes", 1, 0)
+xgb_pred <- factor(xgb_pred, levels = levels(testing_temp_2$churn))
+# Confusion matrix
+conf_matrix <- confusionMatrix(xgb_pred, testing_temp_2$churn)$table
+# Compute cost per customer
+cost.unit <- c(0, 50, 300, 120)  # TN, FP, FN, TP costs
+cost_per_customer <- sum(as.vector(conf_matrix) * cost.unit) / sum(conf_matrix)
+# Output results
+cat("Cost per customer:", cost_per_customer, "\n")
+
+```
+
